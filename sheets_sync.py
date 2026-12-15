@@ -4,7 +4,6 @@ import sqlite3
 from datetime import datetime
 import gspread
 from oauth2client.service_account import ServiceAccountCredentials
-
 # === НАСТРОЙКИ ===
 SHEET_ID = '1YybdZWWlKPUZMqrlMVsh0CAxKs-5WhVn2HYE7que1SM'
 CREDS_JSON = os.getenv("GOOGLE_CREDENTIALS_JSON")
