@@ -351,14 +351,49 @@ async def handle_article_input(message: types.Message, state: FSMContext):
 @dp.callback_query(lambda c: c.data and c.data.startswith(('sell_', 'paid_', 'ship_', 'available_')))
 async def handle_status_change(callback_query: types.CallbackQuery):
     try:
-        # Сразу даем понять, что бот работает
         await callback_query.answer("⏳ Обрабатываю...")
         
         action, article = callback_query.data.split('_', 1)
-        article = article.strip() # Очищаем артикул от скрытых пробелов или переносов
+        article = article.strip()
         
+        # === УМНАЯ ПРОДАЖА (отнимает 1 шт) ===
+        if action == 'sell':
+            result_msg = sheets_sync.sell_part(article)
+            
+            # Обновляем карточку товара в чате (показываем новый остаток)
+            conn = sqlite3.connect("parts_database.db")
+            cursor = conn.cursor()
+            cursor.execute("SELECT артикул, наименование, марка, модель, цена_дром, остаток, локация, status FROM parts WHERE артикул = ?", (article,))
+            row = cursor.fetchone()
+            conn.close()
+            
+            if row:
+                status_emoji = {"available": "🟢 Свободна", "sold": "🔴 Продана", "paid": "🟡 Оплачена", "shipped": "📦 Отгружена"}.get(row[7], "❓ Неизвестно")
+                stock_text = f"📦 Остаток: <b>{row[5]} шт.</b>\n"
+                
+                text = (f"📦 <code>{row[0]}</code>\n"
+                        f"📝 {row[1]}\n"
+                        f"🚗 {row[3]} {row[2]}\n"
+                        f"💰 <b>{row[4] or '?'} ₽</b>\n"
+                        f"📍 {row[6] or 'Не указана'}\n"
+                        f"{stock_text}"
+                        f"📊 Статус: {status_emoji}")
+                
+                keyboard = InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(text="✅ Продать", callback_data=f"sell_{row[0]}"),
+                     InlineKeyboardButton(text="💰 Оплачено", callback_data=f"paid_{row[0]}")],
+                    [InlineKeyboardButton(text="📦 Отгрузить", callback_data=f"ship_{row[0]}"),
+                     InlineKeyboardButton(text="🔄 Вернуть в продажу", callback_data=f"available_{row[0]}")],
+                    [InlineKeyboardButton(text="💰 Оформить продажу", callback_data=f"start_sale_{row[0]}")]
+                ])
+                
+                await callback_query.message.edit_text(text, reply_markup=keyboard, parse_mode="HTML")
+            
+            await callback_query.message.answer(result_msg, parse_mode="HTML")
+            return
+        
+        # === ОСТАЛЬНЫЕ СТАТУСЫ (старая логика) ===
         status_map = {
-            'sell': 'sold',
             'paid': 'paid',
             'ship': 'shipped',
             'available': 'available'
@@ -375,7 +410,6 @@ async def handle_status_change(callback_query: types.CallbackQuery):
         cursor.execute("UPDATE parts SET status = ? WHERE артикул = ?", (new_status, article))
         conn.commit()
         
-        # Проверяем, действительно ли база обновилась
         cursor.execute("SELECT status FROM parts WHERE артикул = ?", (article,))
         check_result = cursor.fetchone()
         conn.close()
@@ -386,31 +420,25 @@ async def handle_status_change(callback_query: types.CallbackQuery):
 
         # 2. Обновляем Google Sheets
         current_date = datetime.now().strftime("%d.%m.%Y %H:%M")
-        status_text = {"sold": "Продана", "paid": "Оплачена", "shipped": "Отгружена", "available": "Свободна"}.get(new_status, new_status)
+        status_text = {"paid": "Оплачена", "shipped": "Отгружена", "available": "Свободна"}.get(new_status, new_status)
         
-        # Вызываем функцию и получаем текстовый отчет
         sync_report = sheets_sync.update_sheet_status(
             article, 
             status_text, 
-            current_date if new_status in ['sold', 'paid', 'shipped'] else ""
+            current_date if new_status in ['paid', 'shipped'] else ""
         )
         
-        # 3. Отправляем подробный отчет пользователю
-        # 3. Отправляем подробный отчет пользователю
-        status_emoji = {"available": "🟢 Свободна", "sold": "🔴 Продана", "paid": "🟡 Оплачена", "shipped": "📦 Отгружена"}.get(new_status, "❓")
-        
-        # Экранируем специальные символы в отчете, чтобы не ломать HTML
+        status_emoji = {"available": "🟢 Свободна", "paid": "🟡 Оплачена", "shipped": "📦 Отгружена"}.get(new_status, "❓")
         safe_report = escape(sync_report)
         
         await callback_query.message.answer(
             f"✅ Статус изменен: {status_emoji}\n"
             f"📦 Артикул: <code>{escape(article)}</code>\n"
-            f" Отчет таблицы: {safe_report}",
+            f"📋 Отчет таблицы: {safe_report}",
             parse_mode="HTML"
         )
         
     except Exception as e:
-        # Если произошла любая ошибка, мы обязательно её увидим в Telegram
         error_msg = f"🔥 КРИТИЧЕСКАЯ ОШИБКА:\n<code>{str(e)}</code>"
         await callback_query.message.answer(error_msg, parse_mode="HTML")
         print(f"ERROR in handle_status_change: {e}")
