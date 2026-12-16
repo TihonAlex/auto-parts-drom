@@ -4,6 +4,7 @@ import sqlite3
 from datetime import datetime
 import gspread
 from oauth2client.service_account import ServiceAccountCredentials
+
 # === НАСТРОЙКИ ===
 SHEET_ID = '1YybdZWWlKPUZMqrlMVsh0CAxKs-5WhVn2HYE7que1SM'
 CREDS_JSON = os.getenv("GOOGLE_CREDENTIALS_JSON")
@@ -16,39 +17,49 @@ SCOPE = [
 
 def get_client():
     """Авторизация в Google Sheets"""
+    if not CREDS_JSON:
+        raise RuntimeError(
+            "❌ Переменная GOOGLE_CREDENTIALS_JSON не задана на Railway. "
+            "Добавь её: Railway → Variables → New Variable → имя GOOGLE_CREDENTIALS_JSON → значение = содержимое credentials.json"
+        )
     try:
-        if CREDS_JSON:
-            creds_dict = json.loads(CREDS_JSON)
-            creds = ServiceAccountCredentials.from_json_keyfile_dict(creds_dict, SCOPE)
-        else:
-            creds = ServiceAccountCredentials.from_json_keyfile_name('credentials.json', SCOPE)
+        creds_dict = json.loads(CREDS_JSON)
+        creds = ServiceAccountCredentials.from_json_keyfile_dict(creds_dict, SCOPE)
         return gspread.authorize(creds)
+    except json.JSONDecodeError as e:
+        raise RuntimeError(f"❌ GOOGLE_CREDENTIALS_JSON — невалидный JSON: {e}")
     except Exception as e:
-        print(f"❌ Ошибка авторизации: {e}")
-        raise e
+        raise RuntimeError(f"❌ Ошибка авторизации Google: {e}")
 
 
 def sell_part(article):
     """
-    Умная продажа: отнимает 1 шт. Если остаток 0 — ставит ПРОДАНО.
-    Обновляет SQLite, Google Таблицу и (локально) parsed_parts.xlsx.
+    Умная продажа: отнимает 1 шт. Если остаток 0 — ставит ПРОДАНО в колонку P (СТАТУС ДРОМ).
+    Красит зелёным жирным. Защищает от повторной продажи.
     """
     clean_article = str(article).strip()
     sold_date = datetime.now().strftime("%d.%m.%Y %H:%M")
 
     try:
-        # === 1. ОБНОВЛЯЕМ SQLITE БАЗУ ===
+        # === 1. ПРОВЕРКА И ОБНОВЛЕНИЕ SQLITE ===
         conn = sqlite3.connect('parts_database.db')
         cursor = conn.cursor()
 
-        cursor.execute("SELECT остаток FROM parts WHERE артикул = ?", (clean_article,))
+        cursor.execute("SELECT остаток, status FROM parts WHERE артикул = ?", (clean_article,))
         row = cursor.fetchone()
 
         if not row:
             conn.close()
             return f"⚠️ Артикул '{clean_article}' не найден в базе бота."
 
-        current_stock = int(row[0]) if row[0] and str(row[0]).isdigit() else 1
+        current_stock_str, current_status = row
+        current_stock = int(current_stock_str) if current_stock_str and str(current_stock_str).isdigit() else 0
+
+        # ЗАЩИТА: если уже продано или остаток 0
+        if current_status == 'sold' or current_stock <= 0:
+            conn.close()
+            return f"⚠️ Артикул '{clean_article}' уже продан. Повторная продажа невозможна."
+
         new_stock = current_stock - 1
 
         if new_stock <= 0:
@@ -63,7 +74,7 @@ def sell_part(article):
         conn.commit()
         conn.close()
 
-        # === 2. ОБНОВЛЯЕМ GOOGLE ТАБЛИЦУ ===
+        # === 2. ОБНОВЛЕНИЕ GOOGLE ТАБЛИЦЫ ===
         client = get_client()
         spreadsheet = client.open_by_key(SHEET_ID)
         sheet = spreadsheet.sheet1
@@ -74,25 +85,18 @@ def sell_part(article):
 
         row_idx = cell.row
 
-        current_sheet_stock = sheet.cell(row_idx, 10).value
-        try:
-            sheet_stock = int(current_sheet_stock)
-        except:
-            sheet_stock = 1
+        # Обновляем остаток в колонке J (10)
+        sheet.update_cell(row_idx, 10, str(new_stock_val))
 
-        new_sheet_stock = sheet_stock - 1
+        if new_stock_val <= 0:
+            # СТАЛО 0: Пишем ПРОДАНО в колонку P (16) — СТАТУС ДРОМ
+            sheet.update_cell(row_idx, 16, "ПРОДАНО")  # Колонка P
+            sheet.update_cell(row_idx, 18, sold_date)   # Колонка R — ДАТА
 
-        # Обновляем остаток в колонке J
-        sheet.update_cell(row_idx, 10, str(new_sheet_stock))
-
-        if new_sheet_stock <= 0:
-            # СТАЛО 0: Красим и ставим статус ПРОДАНО
-            sheet.update_cell(row_idx, 17, "ПРОДАНО")  # Колонка Q
-            sheet.update_cell(row_idx, 18, sold_date)   # Колонка R
-
-            red_color = {'red': 0.8, 'green': 0.0, 'blue': 0.0}
+            # 🟢 ЗЕЛЁНЫЙ жирный шрифт для A, B, P (колонки 0, 1, 15)
+            green_color = {'red': 0.0, 'green': 0.8, 'blue': 0.0}
             requests = []
-            for col_index in [0, 1, 15, 16]:  # A, B, P, Q
+            for col_index in [0, 1, 15]:  # A, B, P
                 requests.append({
                     "repeatCell": {
                         "range": {
@@ -105,7 +109,7 @@ def sell_part(article):
                         "cell": {
                             "userEnteredFormat": {
                                 "textFormat": {
-                                    "foregroundColor": red_color,
+                                    "foregroundColor": green_color,
                                     "bold": True
                                 }
                             }
@@ -115,14 +119,14 @@ def sell_part(article):
                 })
             spreadsheet.batch_update({"requests": requests})
 
-            msg = f"✅ Продано! Остаток: 0. Статус изменён на ПРОДАНО."
+            msg = f"✅ Продано! Остаток: 0. Статус: ПРОДАНО (зелёным)."
         else:
-            # ЕЩЁ ЕСТЬ: Очищаем статус продажи
-            sheet.update_cell(row_idx, 17, "")
-            sheet.update_cell(row_idx, 18, "")
-            msg = f"✅ Продано 1 шт. Остаток на складе: {new_sheet_stock} шт."
+            # ЕЩЁ ЕСТЬ: Очищаем статус в колонке P
+            sheet.update_cell(row_idx, 16, "")  # Очищаем P
+            sheet.update_cell(row_idx, 18, "")  # Очищаем R
+            msg = f"✅ Продано 1 шт. Остаток на складе: {new_stock_val} шт."
 
-        # === 3. ОБНОВЛЯЕМ PARSED_PARTS.XLSX (только локально) ===
+        # === 3. ОБНОВЛЕНИЕ PARSED_PARTS.XLSX (только локально) ===
         try:
             import pandas as pd
             if os.path.exists('parsed_parts.xlsx'):
@@ -130,15 +134,135 @@ def sell_part(article):
                 mask = df['Артикул'].astype(str).str.strip() == clean_article
                 if mask.any():
                     if 'Остаток' in df.columns:
-                        df.loc[mask, 'Остаток'] = new_sheet_stock
-                    if 'СТАТУС ПРОДАЖИ' in df.columns:
-                        df.loc[mask, 'СТАТУС ПРОДАЖИ'] = "ПРОДАНО" if new_sheet_stock <= 0 else ""
-                    if 'ДАТА ПРОДАЖИ' in df.columns and new_sheet_stock <= 0:
+                        df.loc[mask, 'Остаток'] = new_stock_val
+                    if 'СТАТУС ДРОМ' in df.columns:
+                        df.loc[mask, 'СТАТУС ДРОМ'] = "ПРОДАНО" if new_stock_val <= 0 else ""
+                    if 'ДАТА ПРОДАЖИ' in df.columns and new_stock_val <= 0:
                         df.loc[mask, 'ДАТА ПРОДАЖИ'] = sold_date
                     df.to_excel('parsed_parts.xlsx', index=False)
                     print(f"✅ parsed_parts.xlsx обновлён")
         except ImportError:
-            print("⚠️ pandas не установлен — пропускаем Excel (нормально для сервера)")
+            print("⚠️ pandas не установлен — пропускаем Excel")
+        except Exception as e:
+            print(f"⚠️ Не удалось обновить Excel: {e}")
+
+        return msg
+
+    except Exception as e:
+        return f"❌ Ошибка при продаже: {str(e)}"
+
+
+def sell_part(article):
+    """
+    Умная продажа: отнимает 1 шт. Если остаток 0 — ставит ПРОДАНО в колонку P (СТАТУС ДРОМ).
+    Красит зелёным жирным. Защищает от повторной продажи.
+    """
+    clean_article = str(article).strip()
+    sold_date = datetime.now().strftime("%d.%m.%Y %H:%M")
+
+    try:
+        # === 1. ПРОВЕРКА И ОБНОВЛЕНИЕ SQLITE ===
+        conn = sqlite3.connect('parts_database.db')
+        cursor = conn.cursor()
+
+        cursor.execute("SELECT остаток, status FROM parts WHERE артикул = ?", (clean_article,))
+        row = cursor.fetchone()
+
+        if not row:
+            conn.close()
+            return f"⚠️ Артикул '{clean_article}' не найден в базе бота."
+
+        current_stock_str, current_status = row
+        current_stock = int(current_stock_str) if current_stock_str and str(current_stock_str).isdigit() else 0
+
+        # ЗАЩИТА: если уже продано или остаток 0
+        if current_status == 'sold' or current_stock <= 0:
+            conn.close()
+            return f"⚠️ Артикул '{clean_article}' уже продан. Повторная продажа невозможна."
+
+        new_stock = current_stock - 1
+
+        if new_stock <= 0:
+            new_status = 'sold'
+            new_stock_val = 0
+        else:
+            new_status = 'available'
+            new_stock_val = new_stock
+
+        cursor.execute("UPDATE parts SET остаток = ?, status = ? WHERE артикул = ?",
+                       (str(new_stock_val), new_status, clean_article))
+        conn.commit()
+        conn.close()
+
+        # === 2. ОБНОВЛЕНИЕ GOOGLE ТАБЛИЦЫ ===
+        client = get_client()
+        spreadsheet = client.open_by_key(SHEET_ID)
+        sheet = spreadsheet.sheet1
+
+        cell = sheet.find(clean_article)
+        if not cell:
+            return f"⚠️ Артикул '{clean_article}' не найден в Google Таблице."
+
+        row_idx = cell.row
+
+        # Обновляем остаток в колонке J (10)
+        sheet.update_cell(row_idx, 10, str(new_stock_val))
+
+        if new_stock_val <= 0:
+            # СТАЛО 0: Пишем ПРОДАНО в колонку P (16) — СТАТУС ДРОМ
+            sheet.update_cell(row_idx, 16, "ПРОДАНО")  # Колонка P
+            sheet.update_cell(row_idx, 18, sold_date)   # Колонка R — ДАТА
+
+            # 🟢 ЗЕЛЁНЫЙ жирный шрифт для A, B, P (колонки 0, 1, 15)
+            green_color = {'red': 0.0, 'green': 0.8, 'blue': 0.0}
+            requests = []
+            for col_index in [0, 1, 15]:  # A, B, P
+                requests.append({
+                    "repeatCell": {
+                        "range": {
+                            "sheetId": sheet.id,
+                            "startRowIndex": row_idx - 1,
+                            "endRowIndex": row_idx,
+                            "startColumnIndex": col_index,
+                            "endColumnIndex": col_index + 1
+                        },
+                        "cell": {
+                            "userEnteredFormat": {
+                                "textFormat": {
+                                    "foregroundColor": green_color,
+                                    "bold": True
+                                }
+                            }
+                        },
+                        "fields": "userEnteredFormat.textFormat(foregroundColor,bold)"
+                    }
+                })
+            spreadsheet.batch_update({"requests": requests})
+
+            msg = f"✅ Продано! Остаток: 0. Статус: ПРОДАНО (зелёным)."
+        else:
+            # ЕЩЁ ЕСТЬ: Очищаем статус в колонке P
+            sheet.update_cell(row_idx, 16, "")  # Очищаем P
+            sheet.update_cell(row_idx, 18, "")  # Очищаем R
+            msg = f"✅ Продано 1 шт. Остаток на складе: {new_stock_val} шт."
+
+        # === 3. ОБНОВЛЕНИЕ PARSED_PARTS.XLSX (только локально) ===
+        try:
+            import pandas as pd
+            if os.path.exists('parsed_parts.xlsx'):
+                df = pd.read_excel('parsed_parts.xlsx')
+                mask = df['Артикул'].astype(str).str.strip() == clean_article
+                if mask.any():
+                    if 'Остаток' in df.columns:
+                        df.loc[mask, 'Остаток'] = new_stock_val
+                    if 'СТАТУС ДРОМ' in df.columns:
+                        df.loc[mask, 'СТАТУС ДРОМ'] = "ПРОДАНО" if new_stock_val <= 0 else ""
+                    if 'ДАТА ПРОДАЖИ' in df.columns and new_stock_val <= 0:
+                        df.loc[mask, 'ДАТА ПРОДАЖИ'] = sold_date
+                    df.to_excel('parsed_parts.xlsx', index=False)
+                    print(f"✅ parsed_parts.xlsx обновлён")
+        except ImportError:
+            print("⚠️ pandas не установлен — пропускаем Excel")
         except Exception as e:
             print(f"⚠️ Не удалось обновить Excel: {e}")
 
@@ -151,7 +275,7 @@ def sell_part(article):
 def update_sheet_status(article, status, date_str=""):
     """
     Обновляет статус (Оплачена/Отгружена/Свободна/Резерв) в Google Таблице и SQLite.
-    НЕ меняет остаток — только статус.
+    Статус пишется в колонку P (СТАТУС ДРОМ).
     """
     clean_article = str(article).strip()
 
@@ -186,15 +310,16 @@ def update_sheet_status(article, status, date_str=""):
 
         row_idx = cell.row
 
-        sheet.update_cell(row_idx, 17, status)  # Колонка Q — СТАТУС ПРОДАЖИ
+        # Статус в колонку P (16) — СТАТУС ДРОМ
+        sheet.update_cell(row_idx, 16, status)
         if date_str:
-            sheet.update_cell(row_idx, 18, date_str)  # Колонка R — ДАТА ПРОДАЖИ
+            sheet.update_cell(row_idx, 18, date_str)  # Колонка R — ДАТА
 
-        # Если статус "ПРОДАНО" — красим красным жирным
+        # Если статус "ПРОДАНО" — красим зелёным жирным A, B, P
         if status_lower in ['продана', 'продано', 'sold']:
-            red_color = {'red': 0.8, 'green': 0.0, 'blue': 0.0}
+            green_color = {'red': 0.0, 'green': 0.8, 'blue': 0.0}
             requests = []
-            for col_index in [0, 1, 15, 16]:
+            for col_index in [0, 1, 15]:  # A, B, P
                 requests.append({
                     "repeatCell": {
                         "range": {
@@ -207,7 +332,7 @@ def update_sheet_status(article, status, date_str=""):
                         "cell": {
                             "userEnteredFormat": {
                                 "textFormat": {
-                                    "foregroundColor": red_color,
+                                    "foregroundColor": green_color,
                                     "bold": True
                                 }
                             }
@@ -222,6 +347,201 @@ def update_sheet_status(article, status, date_str=""):
     except Exception as e:
         return f"❌ Ошибка: {str(e)}"
 
+
+def sell_part(article):
+    """
+    Умная продажа: отнимает 1 шт. Если остаток 0 — ставит ПРОДАНО в колонку P (СТАТУС ДРОМ).
+    Красит зелёным жирным. Защищает от повторной продажи.
+    """
+    clean_article = str(article).strip()
+    sold_date = datetime.now().strftime("%d.%m.%Y %H:%M")
+
+    try:
+        # === 1. ПРОВЕРКА И ОБНОВЛЕНИЕ SQLITE ===
+        conn = sqlite3.connect('parts_database.db')
+        cursor = conn.cursor()
+
+        cursor.execute("SELECT остаток, status FROM parts WHERE артикул = ?", (clean_article,))
+        row = cursor.fetchone()
+
+        if not row:
+            conn.close()
+            return f"⚠️ Артикул '{clean_article}' не найден в базе бота."
+
+        current_stock_str, current_status = row
+        current_stock = int(current_stock_str) if current_stock_str and str(current_stock_str).isdigit() else 0
+
+        # ЗАЩИТА: если уже продано или остаток 0
+        if current_status == 'sold' or current_stock <= 0:
+            conn.close()
+            return f"⚠️ Артикул '{clean_article}' уже продан. Повторная продажа невозможна."
+
+        new_stock = current_stock - 1
+
+        if new_stock <= 0:
+            new_status = 'sold'
+            new_stock_val = 0
+        else:
+            new_status = 'available'
+            new_stock_val = new_stock
+
+        cursor.execute("UPDATE parts SET остаток = ?, status = ? WHERE артикул = ?",
+                       (str(new_stock_val), new_status, clean_article))
+        conn.commit()
+        conn.close()
+
+        # === 2. ОБНОВЛЕНИЕ GOOGLE ТАБЛИЦЫ ===
+        client = get_client()
+        spreadsheet = client.open_by_key(SHEET_ID)
+        sheet = spreadsheet.sheet1
+
+        cell = sheet.find(clean_article)
+        if not cell:
+            return f"⚠️ Артикул '{clean_article}' не найден в Google Таблице."
+
+        row_idx = cell.row
+
+        # Обновляем остаток в колонке J (10)
+        sheet.update_cell(row_idx, 10, str(new_stock_val))
+
+        if new_stock_val <= 0:
+            # СТАЛО 0: Пишем ПРОДАНО в колонку P (16) — СТАТУС ДРОМ
+            sheet.update_cell(row_idx, 16, "ПРОДАНО")  # Колонка P
+            sheet.update_cell(row_idx, 18, sold_date)   # Колонка R — ДАТА
+
+            # 🟢 ЗЕЛЁНЫЙ жирный шрифт для A, B, P (колонки 0, 1, 15)
+            green_color = {'red': 0.0, 'green': 0.8, 'blue': 0.0}
+            requests = []
+            for col_index in [0, 1, 15]:  # A, B, P
+                requests.append({
+                    "repeatCell": {
+                        "range": {
+                            "sheetId": sheet.id,
+                            "startRowIndex": row_idx - 1,
+                            "endRowIndex": row_idx,
+                            "startColumnIndex": col_index,
+                            "endColumnIndex": col_index + 1
+                        },
+                        "cell": {
+                            "userEnteredFormat": {
+                                "textFormat": {
+                                    "foregroundColor": green_color,
+                                    "bold": True
+                                }
+                            }
+                        },
+                        "fields": "userEnteredFormat.textFormat(foregroundColor,bold)"
+                    }
+                })
+            spreadsheet.batch_update({"requests": requests})
+
+            msg = f"✅ Продано! Остаток: 0. Статус: ПРОДАНО (зелёным)."
+        else:
+            # ЕЩЁ ЕСТЬ: Очищаем статус в колонке P
+            sheet.update_cell(row_idx, 16, "")  # Очищаем P
+            sheet.update_cell(row_idx, 18, "")  # Очищаем R
+            msg = f"✅ Продано 1 шт. Остаток на складе: {new_stock_val} шт."
+
+        # === 3. ОБНОВЛЕНИЕ PARSED_PARTS.XLSX (только локально) ===
+        try:
+            import pandas as pd
+            if os.path.exists('parsed_parts.xlsx'):
+                df = pd.read_excel('parsed_parts.xlsx')
+                mask = df['Артикул'].astype(str).str.strip() == clean_article
+                if mask.any():
+                    if 'Остаток' in df.columns:
+                        df.loc[mask, 'Остаток'] = new_stock_val
+                    if 'СТАТУС ДРОМ' in df.columns:
+                        df.loc[mask, 'СТАТУС ДРОМ'] = "ПРОДАНО" if new_stock_val <= 0 else ""
+                    if 'ДАТА ПРОДАЖИ' in df.columns and new_stock_val <= 0:
+                        df.loc[mask, 'ДАТА ПРОДАЖИ'] = sold_date
+                    df.to_excel('parsed_parts.xlsx', index=False)
+                    print(f"✅ parsed_parts.xlsx обновлён")
+        except ImportError:
+            print("⚠️ pandas не установлен — пропускаем Excel")
+        except Exception as e:
+            print(f"⚠️ Не удалось обновить Excel: {e}")
+
+        return msg
+
+    except Exception as e:
+        return f"❌ Ошибка при продаже: {str(e)}"
+
+
+def update_sheet_status(article, status, date_str=""):
+    """
+    Обновляет статус (Оплачена/Отгружена/Свободна/Резерв) в Google Таблице и SQLite.
+    Статус пишется в колонку P (СТАТУС ДРОМ).
+    """
+    clean_article = str(article).strip()
+
+    try:
+        # === 1. SQLITE ===
+        conn = sqlite3.connect('parts_database.db')
+        cursor = conn.cursor()
+
+        status_lower = status.lower()
+        db_status_map = {
+            'оплачена': 'paid',
+            'отгружена': 'shipped',
+            'свободна': 'available',
+            'резерв': 'reserved',
+            'продана': 'sold',
+            'продано': 'sold'
+        }
+        db_status = db_status_map.get(status_lower, status_lower)
+
+        cursor.execute("UPDATE parts SET status = ? WHERE артикул = ?", (db_status, clean_article))
+        conn.commit()
+        conn.close()
+
+        # === 2. GOOGLE ТАБЛИЦА ===
+        client = get_client()
+        spreadsheet = client.open_by_key(SHEET_ID)
+        sheet = spreadsheet.sheet1
+
+        cell = sheet.find(clean_article)
+        if not cell:
+            return f"⚠️ Артикул '{clean_article}' не найден в Google Таблице."
+
+        row_idx = cell.row
+
+        # Статус в колонку P (16) — СТАТУС ДРОМ
+        sheet.update_cell(row_idx, 16, status)
+        if date_str:
+            sheet.update_cell(row_idx, 18, date_str)  # Колонка R — ДАТА
+
+        # Если статус "ПРОДАНО" — красим зелёным жирным A, B, P
+        if status_lower in ['продана', 'продано', 'sold']:
+            green_color = {'red': 0.0, 'green': 0.8, 'blue': 0.0}
+            requests = []
+            for col_index in [0, 1, 15]:  # A, B, P
+                requests.append({
+                    "repeatCell": {
+                        "range": {
+                            "sheetId": sheet.id,
+                            "startRowIndex": row_idx - 1,
+                            "endRowIndex": row_idx,
+                            "startColumnIndex": col_index,
+                            "endColumnIndex": col_index + 1
+                        },
+                        "cell": {
+                            "userEnteredFormat": {
+                                "textFormat": {
+                                    "foregroundColor": green_color,
+                                    "bold": True
+                                }
+                            }
+                        },
+                        "fields": "userEnteredFormat.textFormat(foregroundColor,bold)"
+                    }
+                })
+            spreadsheet.batch_update({"requests": requests})
+
+        return f"✅ Артикул '{clean_article}' обновлён. Статус: '{status}'"
+
+    except Exception as e:
+        return f"❌ Ошибка: {str(e)}"
 
 def export_db_to_sheet():
     """Выгружает данные из SQLite в Google Таблицу (18 колонок A-R)"""
