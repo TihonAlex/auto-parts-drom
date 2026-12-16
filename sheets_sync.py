@@ -271,6 +271,108 @@ def sell_part(article):
     except Exception as e:
         return f"❌ Ошибка при продаже: {str(e)}"
 
+def restore_part(article):
+    """
+    Возврат детали в продажу:
+    - Восстанавливает 1 шт в остаток
+    - Убирает статус ПРОДАНО из колонки P (СТАТУС ДРОМ)
+    - Очищает дату продажи в колонке R
+    - Сбрасывает зелёное форматирование на чёрное (A, B, P)
+    - Меняет статус в SQLite на 'available'
+    """
+    clean_article = str(article).strip()
+
+    try:
+        # === 1. ПРОВЕРКА И ОБНОВЛЕНИЕ SQLITE ===
+        conn = sqlite3.connect('parts_database.db')
+        cursor = conn.cursor()
+
+        cursor.execute("SELECT остаток, status FROM parts WHERE артикул = ?", (clean_article,))
+        row = cursor.fetchone()
+
+        if not row:
+            conn.close()
+            return f"⚠️ Артикул '{clean_article}' не найден в базе бота."
+
+        current_stock_str, current_status = row
+        current_stock = int(current_stock_str) if current_stock_str and str(current_stock_str).isdigit() else 0
+
+        # Возвращаем 1 шт (если был 0 — станет 1, если был 1 — станет 2)
+        new_stock = current_stock + 1
+
+        cursor.execute("UPDATE parts SET остаток = ?, status = ? WHERE артикул = ?",
+                       (str(new_stock), 'available', clean_article))
+        conn.commit()
+        conn.close()
+
+        # === 2. ОБНОВЛЕНИЕ GOOGLE ТАБЛИЦЫ ===
+        client = get_client()
+        spreadsheet = client.open_by_key(SHEET_ID)
+        sheet = spreadsheet.sheet1
+
+        cell = sheet.find(clean_article)
+        if not cell:
+            return f"⚠️ Артикул '{clean_article}' не найден в Google Таблице."
+
+        row_idx = cell.row
+
+        # Восстанавливаем остаток в колонке J (10)
+        sheet.update_cell(row_idx, 10, str(new_stock))
+
+        # Очищаем статус ПРОДАНО в колонке P (16) и дату в R (18)
+        sheet.update_cell(row_idx, 16, "")
+        sheet.update_cell(row_idx, 18, "")
+
+        # ⚫ СБРАСЫВАЕМ зелёное форматирование → чёрный, не жирный (A, B, P)
+        black_color = {'red': 0.0, 'green': 0.0, 'blue': 0.0}
+        requests = []
+        for col_index in [0, 1, 15]:  # A, B, P
+            requests.append({
+                "repeatCell": {
+                    "range": {
+                        "sheetId": sheet.id,
+                        "startRowIndex": row_idx - 1,
+                        "endRowIndex": row_idx,
+                        "startColumnIndex": col_index,
+                        "endColumnIndex": col_index + 1
+                    },
+                    "cell": {
+                        "userEnteredFormat": {
+                            "textFormat": {
+                                "foregroundColor": black_color,
+                                "bold": False
+                            }
+                        }
+                    },
+                    "fields": "userEnteredFormat.textFormat(foregroundColor,bold)"
+                }
+            })
+        spreadsheet.batch_update({"requests": requests})
+
+        # === 3. ОБНОВЛЕНИЕ PARSED_PARTS.XLSX (только локально) ===
+        try:
+            import pandas as pd
+            if os.path.exists('parsed_parts.xlsx'):
+                df = pd.read_excel('parsed_parts.xlsx')
+                mask = df['Артикул'].astype(str).str.strip() == clean_article
+                if mask.any():
+                    if 'Остаток' in df.columns:
+                        df.loc[mask, 'Остаток'] = new_stock
+                    if 'СТАТУС ДРОМ' in df.columns:
+                        df.loc[mask, 'СТАТУС ДРОМ'] = ""
+                    if 'ДАТА ПРОДАЖИ' in df.columns:
+                        df.loc[mask, 'ДАТА ПРОДАЖИ'] = ""
+                    df.to_excel('parsed_parts.xlsx', index=False)
+                    print(f"✅ parsed_parts.xlsx обновлён (возврат)")
+        except ImportError:
+            print("⚠️ pandas не установлен — пропускаем Excel")
+        except Exception as e:
+            print(f"⚠️ Не удалось обновить Excel: {e}")
+
+        return f"🔄 Артикул '{clean_article}' возвращён в продажу. Остаток: {new_stock} шт."
+
+    except Exception as e:
+        return f"❌ Ошибка при возврате: {str(e)}"
 
 def update_sheet_status(article, status, date_str=""):
     """
